@@ -127,11 +127,12 @@ struct timeval sct_stable_wait_time = { .tv_usec = 100000 };
 static unsigned int default_spt_timeout_epoch;
 unsigned int down_nid_spt_timeout_epoch = 24;
 
-/* Assumes only a single outstanding packet limit is used. */
-static unsigned int default_get_packets_inflight;
-static unsigned int default_put_limit_inflight;
-static unsigned int default_ioi_ord_limit_inflight;
-static unsigned int default_ioi_unord_limit_inflight;
+/* Outstanding packet limits found when the first NID was parked. The driver
+ * owns these limits and programs them when the link comes up, which may be
+ * after the retry handler has started, so they are not read at startup.
+ * Assumes only a single outstanding packet limit is used.
+ */
+static union c_oxe_cfg_outstanding_limit saved_outstanding_limit;
 unsigned int down_nid_get_packets_inflight = 128;
 unsigned int down_nid_put_packets_inflight = 128;
 
@@ -931,19 +932,58 @@ static void modify_spt_timeout(struct retry_handler *rh, int spt_timeout_epoch)
 		  cur_spt_timeout_epoch, spt_timeout_epoch);
 }
 
-static void modify_mcu_inflight(struct retry_handler *rh,
-				unsigned int get, unsigned int put,
-				unsigned int ioi_ord, unsigned int ioi_unord)
+/* The first NID has been parked. Shorten the SPT timeout and save the
+ * outstanding packet limits before replacing them with the down NID limits.
+ */
+static void set_down_nid_cfg(struct retry_handler *rh)
 {
-	union c_oxe_cfg_outstanding_limit limit = {
-		.get_limit = get,
-		.put_limit = put,
-		.ioi_ord_limit = ioi_ord,
-		.ioi_unord_limit = ioi_unord,
-	};
+	union c_oxe_cfg_outstanding_limit limit;
+
+	modify_spt_timeout(rh, down_nid_spt_timeout_epoch);
+
+	cxil_read_csr(rh->dev, C_OXE_CFG_OUTSTANDING_LIMIT(0),
+		      &saved_outstanding_limit,
+		      sizeof(saved_outstanding_limit));
+
+	limit = saved_outstanding_limit;
+	limit.get_limit = down_nid_get_packets_inflight;
+	limit.put_limit = down_nid_put_packets_inflight;
+	limit.ioi_ord_limit = down_nid_put_packets_inflight;
+	limit.ioi_unord_limit = down_nid_put_packets_inflight;
 
 	cxil_write_csr(rh->dev, C_OXE_CFG_OUTSTANDING_LIMIT(0), &limit,
 		       sizeof(limit));
+
+	rh_printf(rh, LOG_DEBUG,
+		  "Outstanding limits saved (get=%u put=%u ioi_ord=%u ioi_unord=%u), now get=%u put=%u ioi_ord=%u ioi_unord=%u\n",
+		  (unsigned int)saved_outstanding_limit.get_limit,
+		  (unsigned int)saved_outstanding_limit.put_limit,
+		  (unsigned int)saved_outstanding_limit.ioi_ord_limit,
+		  (unsigned int)saved_outstanding_limit.ioi_unord_limit,
+		  (unsigned int)limit.get_limit,
+		  (unsigned int)limit.put_limit,
+		  (unsigned int)limit.ioi_ord_limit,
+		  (unsigned int)limit.ioi_unord_limit);
+}
+
+/* No NID is parked anymore, or the retry handler is exiting while NIDs are
+ * parked. Restore the SPT timeout and the outstanding packet limits saved
+ * when the first NID was parked.
+ */
+static void clear_down_nid_cfg(struct retry_handler *rh)
+{
+	modify_spt_timeout(rh, default_spt_timeout_epoch);
+
+	cxil_write_csr(rh->dev, C_OXE_CFG_OUTSTANDING_LIMIT(0),
+		       &saved_outstanding_limit,
+		       sizeof(saved_outstanding_limit));
+
+	rh_printf(rh, LOG_DEBUG,
+		  "Outstanding limits restored (get=%u put=%u ioi_ord=%u ioi_unord=%u)\n",
+		  (unsigned int)saved_outstanding_limit.get_limit,
+		  (unsigned int)saved_outstanding_limit.put_limit,
+		  (unsigned int)saved_outstanding_limit.ioi_ord_limit,
+		  (unsigned int)saved_outstanding_limit.ioi_unord_limit);
 }
 
 #define SWITCH_ID(nid) ((nid) & switch_id_mask)
@@ -1115,13 +1155,8 @@ void nid_tree_del(struct retry_handler *rh, uint32_t nid)
 		 * configuration.
 		 */
 		rh->parked_nids--;
-		if (rh->parked_nids == 0) {
-			modify_spt_timeout(rh, default_spt_timeout_epoch);
-			modify_mcu_inflight(rh, default_get_packets_inflight,
-					    default_put_limit_inflight,
-					    default_ioi_ord_limit_inflight,
-					    default_ioi_unord_limit_inflight);
-		}
+		if (rh->parked_nids == 0)
+			clear_down_nid_cfg(rh);
 	}
 
 	timer_del(&entry->timeout_list);
@@ -1213,13 +1248,8 @@ void nid_tree_inc(struct retry_handler *rh, uint32_t nid)
 		entry->parked = true;
 		switch_tree_inc(rh, entry->nid);
 
-		if (rh->parked_nids == 0) {
-			modify_spt_timeout(rh, down_nid_spt_timeout_epoch);
-			modify_mcu_inflight(rh, down_nid_get_packets_inflight,
-					    down_nid_put_packets_inflight,
-					    down_nid_put_packets_inflight,
-					    down_nid_put_packets_inflight);
-		}
+		if (rh->parked_nids == 0)
+			set_down_nid_cfg(rh);
 
 		rh->parked_nids++;
 		if (rh->parked_nids > rh->stats.max_parked_nids)
@@ -2085,7 +2115,6 @@ static int start_rh(struct retry_handler *rh, unsigned int dev_id)
 			.svc_member.uid = geteuid()
 		},
 	};
-	union c_oxe_cfg_outstanding_limit limit;
 	int page_size = sysconf(_SC_PAGESIZE);
 
 	ret = cxil_open_device(dev_id, &rh->dev);
@@ -2187,13 +2216,6 @@ static int start_rh(struct retry_handler *rh, unsigned int dev_id)
 		      &rh->mb_sts_rev, sizeof(rh->mb_sts_rev));
 
 	setup_timing(rh);
-
-	cxil_read_csr(rh->dev, C_OXE_CFG_OUTSTANDING_LIMIT(0), &limit,
-		      sizeof(limit));
-	default_get_packets_inflight = limit.get_limit;
-	default_put_limit_inflight = limit.put_limit;
-	default_ioi_ord_limit_inflight = limit.ioi_ord_limit;
-	default_ioi_unord_limit_inflight = limit.ioi_unord_limit;
 
 	rh->nid_tree = NULL;
 	rh->nid_tree_count = 0;
@@ -2297,21 +2319,14 @@ static void signal_cb(uv_signal_t *handle, int signum)
 {
 	struct retry_handler *rh = handle->data;
 
-	if (signum == SIGINT) {
-		modify_spt_timeout(rh, default_spt_timeout_epoch);
-		modify_mcu_inflight(rh, default_get_packets_inflight,
-				    default_put_limit_inflight,
-				    default_ioi_ord_limit_inflight,
-				    default_ioi_unord_limit_inflight);
-		rh_printf(rh, LOG_ALERT, "got SIGINT\n");
-		uv_stop(loop);
-	} else if (signum == SIGTERM) {
-		modify_spt_timeout(rh, default_spt_timeout_epoch);
-		modify_mcu_inflight(rh, default_get_packets_inflight,
-				    default_put_limit_inflight,
-				    default_ioi_ord_limit_inflight,
-				    default_ioi_unord_limit_inflight);
-		rh_printf(rh, LOG_ALERT, "got SIGTERM\n");
+	if (signum == SIGINT || signum == SIGTERM) {
+		/* The SPT timeout and the outstanding packet limits are only
+		 * modified while NIDs are parked.
+		 */
+		if (rh->parked_nids > 0)
+			clear_down_nid_cfg(rh);
+		rh_printf(rh, LOG_ALERT, "got %s\n",
+			  signum == SIGINT ? "SIGINT" : "SIGTERM");
 		uv_stop(loop);
 	} else if (signum == SIGHUP) {
 		rh_printf(rh, LOG_WARNING, "got SIGHUP\n");
