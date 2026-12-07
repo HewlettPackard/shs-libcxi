@@ -156,6 +156,10 @@ struct heatsink_ctx {
 	int board_type;
 	sensors_chip_name const *sensor;
 
+	/* PIDs of the traffic-generating children, owned by the parent only */
+	pid_t *child_pids;
+	size_t num_children;
+
 	/* configuration based on multiple command line opts */
 	bool use_idc;
 	bool use_hrp;
@@ -191,6 +195,21 @@ struct sensor_readings {
 	int trvdd_pwr;
 	int qsfp_pwr;
 };
+
+/* Tell each traffic-generating child to stop. The children are signalled
+ * individually rather than through the process group, which may also contain
+ * unrelated processes such as the shell of a remote launcher.
+ */
+static void stop_children(const struct heatsink_ctx *ctx)
+{
+	size_t i;
+
+	for (i = 0; i < ctx->num_children; i++) {
+		if (kill(ctx->child_pids[i], SIGUSR1) < 0)
+			fprintf(stderr, "Failed to signal child pid %ld: %s\n",
+				(long)ctx->child_pids[i], strerror(errno));
+	}
+}
 
 /* Use two semaphores to synchronize the parent and children processes */
 static int synchronize(struct heatsink_ctx *ctx, struct heatsink_opts *opts)
@@ -1203,7 +1222,7 @@ static int monitor_sensors(struct heatsink_ctx *ctx, struct heatsink_opts *opts)
 	}
 
 	/* Stop the other processes */
-	kill(0, SIGUSR1);
+	stop_children(ctx);
 
 	if (!rc)
 		rc = print_results(max, (bw_count ? (bw_sum / bw_count) : 0),
@@ -1676,6 +1695,7 @@ int main(int argc, char **argv)
 	uint32_t svc_id = CXI_DEFAULT_SVC_ID;
 	cpu_set_t mask;
 	int p;
+	pid_t pid;
 	char sem_p_name[MAX_SEM_NAME];
 	char sem_c_name[MAX_SEM_NAME];
 	int status;
@@ -1974,18 +1994,29 @@ int main(int argc, char **argv)
 			strerror(-rc));
 		goto cleanup;
 	}
+	ctx.child_pids = calloc(opts.procs - 1, sizeof(*ctx.child_pids));
+	if (!ctx.child_pids) {
+		rc = -ENOMEM;
+		fprintf(stderr, "Failed to allocate child PID list: %s\n",
+			strerror(-rc));
+		goto cleanup;
+	}
 	fflush(stdout);
 	for (p = 0; p < (opts.procs - 1); p++) {
-		rc = fork();
-		if (rc < 0) {
+		pid = fork();
+		if (pid < 0) {
 			rc = -errno;
 			fprintf(stderr, "fork: %s\n", strerror(-rc));
 			goto cleanup;
 		}
-		if (rc)
-			continue;
-		else
+		if (!pid) {
+			/* Children must never signal their siblings */
+			free(ctx.child_pids);
+			ctx.child_pids = NULL;
+			ctx.num_children = 0;
 			break;
+		}
+		ctx.child_pids[ctx.num_children++] = pid;
 	}
 
 	/* Set core affinities */
@@ -2037,7 +2068,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "Failed to map CSRs: %s\n",
 				strerror(-rc));
 			/* Probably not root, sync then quit */
-			kill(0, SIGUSR1);
+			stop_children(&ctx);
 			run_finished = 1;
 		}
 
@@ -2136,6 +2167,7 @@ cleanup:
 		close_sensor_files(&ctx);
 	if (affinities)
 		free(affinities);
+	free(ctx.child_pids);
 
 	if (rc || run_rc < 0)
 		return 1;
